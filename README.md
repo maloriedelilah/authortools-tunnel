@@ -87,8 +87,10 @@ be readable by uid 10001, which owns it here, and by no one else. Then take
 1. Change what you need. For a new cloudflared, change the version and both
    sums together, from that release's notes, and re-hash the downloaded
    binaries. It needs a PR, green CI and Errata's review, as anywhere.
-2. Tag the merge commit `v<cloudflared version>-<n>`, for example
-   `v2026.12.0-1`. `n` counts this repo's own releases on that cloudflared.
+2. An admin tags the merge commit on main `v<cloudflared version>-<n>`,
+   for example `v2026.12.0-1`. `n` counts this repo's own releases on that
+   cloudflared. A tag ruleset limits `v*` tags to admins, and the workflow
+   refuses a tag that isn't exactly that shape or isn't on main.
 3. The `release` workflow then:
    - checks that the tag matches the Dockerfile;
    - builds amd64 and arm64 natively and pushes them;

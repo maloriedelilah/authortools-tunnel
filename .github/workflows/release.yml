@@ -1,5 +1,6 @@
 name: release
-# A release is a tag v<cloudflared version>-<n> on main, e.g. v2026.12.0-1
+# A release is a tag v<cloudflared version>-<n> on main, e.g. v2026.12.0-1,
+# created by an admin (a tag ruleset limits v* tags to admins)
 # (n counts this repo's own changes on that cloudflared). It builds both
 # arches natively, pushes them to ghcr.io/maloriedelilah/tunnel, joins them
 # under the tag's version, and prints the digest sites pin
@@ -25,16 +26,29 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - id: v
-        name: The tag names this Dockerfile's cloudflared
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        # A tag on any other commit would publish whatever that commit
+        # builds. (A tag ruleset limiting v* tags to admins is the setting
+        # that closes this for a branch whose own workflow drops this step.)
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Did: check the tagged commit ($GITHUB_SHA) is on main. Expected: an ancestor of origin/main. Got: it isn't. Next: tag a commit on main."
+            exit 1
+          fi
+      - id: v
+        name: The tag is exactly v<this Dockerfile's cloudflared>-<n>
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
           want="$(sed -n 's/^ARG CLOUDFLARED_VERSION=//p' Dockerfile)"
-          case "$tag" in
-            "$want"-[0-9]*) ;;
-            *) echo "Did: read the tag. Expected: v${want}-<n> (Dockerfile pins cloudflared ${want}). Got: ${GITHUB_REF_NAME}. Next: tag v${want}-1 (or the next n)."; exit 1 ;;
-          esac
-          echo "version=$tag" >>"$GITHUB_OUTPUT"
+          if ! printf '%s' "$want" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then echo "Dockerfile's CLOUDFLARED_VERSION isn't x.y.z: $want"; exit 1; fi
+          if ! printf '%s' "$REF" | grep -Eqx "v${want//./\\.}-[0-9]+"; then
+            echo "Did: read the tag. Expected: v${want}-<n> (Dockerfile pins cloudflared ${want}). Got: something else. Next: tag v${want}-1 (or the next n)."
+            exit 1
+          fi
+          echo "version=${REF#v}" >>"$GITHUB_OUTPUT"
       - run: bash test/provision.sh
 
   build:
@@ -56,11 +70,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Sign in to GHCR (this run's token only)
-        run: printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
       - name: Build and push ${{ matrix.arch }}
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          tag="$IMAGE:${{ needs.check.outputs.version }}-${{ matrix.arch }}"
-          docker build --build-arg TARGETARCH=${{ matrix.arch }} -t "$tag" .
+          tag="$IMAGE:$VERSION-$ARCH"
+          docker build --build-arg TARGETARCH="$ARCH" -t "$tag" .
           test "$(docker run --rm --entrypoint id "$tag" -u)" = 10001
           docker push "$tag"
       - if: always()
@@ -75,10 +95,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Sign in to GHCR (this run's token only)
-        run: printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
       - name: Join both arches under the version, and print the digest to pin
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          v="${{ needs.check.outputs.version }}"
+          v="$VERSION"
           docker buildx imagetools create -t "$IMAGE:$v" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"
           digest="$(docker buildx imagetools inspect "$IMAGE:$v" --format '{{json .Manifest}}' | jq -r .digest)"
           case "$digest" in sha256:*) ;; *) echo "no digest for $IMAGE:$v"; exit 1 ;; esac
