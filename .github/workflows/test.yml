@@ -1,0 +1,98 @@
+name: test
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  provision:
+    # The entrypoint against a mock Cloudflare API: what it writes in DNS,
+    # what it hands cloudflared, every refusal, and the A/B pair.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: bash test/provision.sh
+      - name: frontdoor.sh parses
+        run: bash -n frontdoor.sh
+
+  image:
+    # Both arches build natively (the sum check is in the build), and the
+    # amd64 image is checked the way a site runs it: uid 10001, read-only,
+    # no capabilities, idle without values, and a dry run with values but no
+    # token file refuses (exit 3), so ship.sh --tunnel keeps the old one.
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Every FROM is pinned by digest (standards:images)
+        run: |
+          froms="$(grep -nE '^FROM ' Dockerfile | grep -vE '^[0-9]+:FROM [^ ]+@sha256:[0-9a-f]{64}( |$)' || true)"
+          if [ -n "$froms" ]; then echo "FROM not pinned by digest: $froms"; exit 1; fi
+      - name: Build, and run it as a site does
+        run: |
+          img="$(docker build -q --build-arg TARGETARCH=${{ matrix.arch }} .)"
+          test "$(docker run --rm --entrypoint id "$img" -u)" = 10001
+          test "$(docker run --rm --entrypoint uname "$img" -m)" = "$([ ${{ matrix.arch }} = amd64 ] && echo x86_64 || echo aarch64)"
+          docker run --rm --entrypoint cloudflared "$img" --version
+          hard="--read-only --tmpfs /run:size=1m,uid=10001,gid=10001 --cap-drop ALL --security-opt no-new-privileges:true"
+          docker run --rm $hard -e DRY_RUN=1 "$img" | tee "$RUNNER_TEMP/idle.log"
+          grep -q "would idle" "$RUNNER_TEMP/idle.log"
+          set +e
+          docker run --rm $hard -e DRY_RUN=1 -e CF_ACCOUNT_ID=a -e CF_ZONE_ID=z -e DOMAIN=example.authortools.net \
+            -e TUNNEL_ALLOWED=example.authortools.net -e TUNNEL_NAME=example-prod \
+            -e CLOUDFLARE_API_TOKEN_FILE=/run/secrets/cloudflare_api_token "$img"
+          rc=$?
+          set -e
+          test "$rc" = 3
+
+  compose:
+    # The example front door every site copies: hardened, the token a
+    # compose secret (never env), and B never creates the tunnel.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          mkdir -p secrets && : > secrets/cloudflare_api_token
+          cfg="$(docker compose -f compose.example.yml config --no-interpolate --format json 2>/dev/null || docker compose -f compose.example.yml config --format json)"
+          for svc in tunnel tunnel-b; do
+            printf '%s' "$cfg" | jq -e --arg s "$svc" '.services[$s]
+              | .read_only == true and .cap_drop == ["ALL"]
+              and ((.security_opt // []) | index("no-new-privileges:true") != null)
+              and ((.environment // {}) | has("CLOUDFLARE_API_TOKEN") | not)
+              and .environment.CLOUDFLARE_API_TOKEN_FILE == "/run/secrets/cloudflare_api_token"
+              and ([.secrets[] | select(.source == "cloudflare_api_token")] | length == 1)
+              and ([.tmpfs[] | select(startswith("/run:"))] | length == 1)
+              and (.image | test("@sha256:"))' >/dev/null || { echo "$svc is not hardened as required"; exit 1; }
+          done
+          printf '%s' "$cfg" | jq -e '.services["tunnel-b"].environment.TUNNEL_CREATE == "0" and (.services.tunnel.environment.TUNNEL_CREATE == null)' >/dev/null
+
+  # The one check main's ruleset requires (standards:changes). It passes only
+  # when every job above passed.
+  test:
+    runs-on: ubuntu-latest
+    needs: [provision, image, compose]
+    if: always()
+    steps:
+      - run: |
+          echo "provision: ${{ needs.provision.result }}, image: ${{ needs.image.result }}, compose: ${{ needs.compose.result }}"
+          test "${{ needs.provision.result }}" = success && test "${{ needs.image.result }}" = success && test "${{ needs.compose.result }}" = success

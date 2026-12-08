@@ -1,0 +1,96 @@
+name: release
+# A release is a tag v<cloudflared version>-<n> on main, e.g. v2026.12.0-1
+# (n counts this repo's own changes on that cloudflared). It builds both
+# arches natively, pushes them to ghcr.io/maloriedelilah/tunnel, joins them
+# under the tag's version, and prints the digest sites pin
+# (standards:tunnel). The GITHUB_TOKEN gets packages: write for this
+# workflow only; nothing else here can publish.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/maloriedelilah/tunnel
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: v
+        name: The tag names this Dockerfile's cloudflared
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          want="$(sed -n 's/^ARG CLOUDFLARED_VERSION=//p' Dockerfile)"
+          case "$tag" in
+            "$want"-[0-9]*) ;;
+            *) echo "Did: read the tag. Expected: v${want}-<n> (Dockerfile pins cloudflared ${want}). Got: ${GITHUB_REF_NAME}. Next: tag v${want}-1 (or the next n)."; exit 1 ;;
+          esac
+          echo "version=$tag" >>"$GITHUB_OUTPUT"
+      - run: bash test/provision.sh
+
+  build:
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Sign in to GHCR (this run's token only)
+        run: printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push ${{ matrix.arch }}
+        run: |
+          tag="$IMAGE:${{ needs.check.outputs.version }}-${{ matrix.arch }}"
+          docker build --build-arg TARGETARCH=${{ matrix.arch }} -t "$tag" .
+          test "$(docker run --rm --entrypoint id "$tag" -u)" = 10001
+          docker push "$tag"
+      - if: always()
+        run: docker logout ghcr.io
+
+  publish:
+    needs: [check, build]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sign in to GHCR (this run's token only)
+        run: printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Join both arches under the version, and print the digest to pin
+        run: |
+          v="${{ needs.check.outputs.version }}"
+          docker buildx imagetools create -t "$IMAGE:$v" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$v" --format '{{json .Manifest}}' | jq -r .digest)"
+          case "$digest" in sha256:*) ;; *) echo "no digest for $IMAGE:$v"; exit 1 ;; esac
+          {
+            echo "### $IMAGE:$v"
+            echo
+            echo "Pin it in each site's compose file:"
+            echo
+            echo '```'
+            echo "image: $IMAGE:$v@$digest"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "image: $IMAGE:$v@$digest"
+      - if: always()
+        run: docker logout ghcr.io
