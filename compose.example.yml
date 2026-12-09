@@ -1,0 +1,76 @@
+# The front door for a Linode site, as an A/B pair (standards:tunnel,
+# PLAT-107). Copy these services into the site's compose file, then change
+# only what the comments say. Two pairs, each a Caddy and a connector of the
+# one Cloudflare tunnel: Cloudflare spreads traffic over the connected
+# connectors and stops sending to one that disconnects, and cloudflared
+# drains on SIGTERM, so frontdoor.sh replaces one pair while the other
+# serves (Write's WR-137).
+#
+# The image is named by version AND digest (standards:images); the release
+# notes in authortools-tunnel give both. Never `build:` a tunnel in a site.
+
+x-tunnel: &tunnel
+  # CHANGE: the version and digest from the latest release notes.
+  image: ghcr.io/maloriedelilah/tunnel:2026.12.0-1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  restart: unless-stopped
+  # cloudflared drains for up to 30 s (--grace-period); Docker waits 40.
+  stop_grace_period: 40s
+  # Hardened (KS-31): the image runs as uid 10001; nothing can write outside
+  # the two tmpfs mounts (the run token goes to /run/tunnel/token).
+  read_only: true
+  tmpfs:
+    - /run:size=1m,mode=0700,uid=10001,gid=10001
+    - /tmp:size=8m,mode=0700,uid=10001,gid=10001
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 200
+  mem_limit: 256m
+  # The API token is a file, never env: the compose secret below, which
+  # platform.json lists under secret_files (Prime writes it once granted).
+  secrets: [cloudflare_api_token]
+  environment: &tunnel-env
+    CLOUDFLARE_API_TOKEN_FILE: /run/secrets/cloudflare_api_token
+    CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+    CF_ZONE_ID: ${CF_ZONE_ID:-}
+    DOMAIN: ${TUNNEL_DOMAIN:-}
+    # Literals, never from .env, so a typo there can't point this box at
+    # another site's tunnel (the connector refuses a name not listed here).
+    TUNNEL_NAME: example-prod                  # CHANGE: this site's tunnel
+    TUNNEL_ALLOWED: example.authortools.net    # CHANGE: the names it may serve
+    # This site's Caddy, tunnel-only listener (never published on the host).
+    CADDY_SVC: http://caddy:8080               # CHANGE if your Caddy listens elsewhere
+    # 1 = overwrite a CNAME that points at a different tunnel or service.
+    # Leave blank; set it only for a deliberate move, then blank it again.
+    TUNNEL_TAKEOVER: ${TUNNEL_TAKEOVER:-}
+
+services:
+  tunnel:
+    <<: *tunnel
+    depends_on:
+      caddy:
+        condition: service_healthy
+    networks: [front_a]
+
+  tunnel-b:
+    <<: *tunnel
+    environment:
+      <<: *tunnel-env
+      # B never creates the tunnel: on a fresh box it waits for A.
+      TUNNEL_CREATE: "0"
+    depends_on:
+      caddy-b:
+        condition: service_healthy
+    networks: [front_b]
+
+  # caddy and caddy-b: the site's own Caddy service, twice. caddy joins
+  # front_a; caddy-b joins front_b with the network alias "caddy", so each
+  # connector's CADDY_SVC (http://caddy:8080) reaches its own pair's Caddy.
+  # Both also join the site's backend network. See Write's docker-compose.yml (WR-137) for a worked pair.
+
+secrets:
+  cloudflare_api_token:
+    file: ./secrets/cloudflare_api_token
+
+networks:
+  front_a: {}
+  front_b: {}
