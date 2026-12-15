@@ -12,6 +12,7 @@ one place to fix. Before this, 14 repos each built their own.
 | `healthcheck.sh` | Healthy means cloudflared holds a connection to the edge |
 | `compose.example.yml` | The A/B front door a site copies into its compose file |
 | `frontdoor.sh` | Rolls Caddy and the tunnel one pair at a time; sites vendor it into `deploy/` |
+| `readsecret.sh` | `read_secret` and `write_secret` for a deploy's one-line secret files; sites vendor it into `deploy/` |
 | `test/` | The entrypoint against a mock Cloudflare API |
 
 ## What the image does
@@ -70,17 +71,43 @@ one place to fix. Before this, 14 repos each built their own.
 
 Prime writes `secrets/cloudflare_api_token` beside the compose file for a
 granted `secret_files` entry. To write it by hand, use the same token that's
-in `.env` today:
+in `.env` today, with `write_secret` from the site's vendored
+`deploy/readsecret.sh`. It asks for the value without showing it, and
+refuses a pasted `NAME=` line, quotes, or nothing, before touching the file:
 
 ```sh
-umask 077; mkdir -p secrets
-IFS= read -rs TOKEN && printf '%s\n' "$TOKEN" > secrets/cloudflare_api_token && unset TOKEN
-sudo chown 10001:10001 secrets/cloudflare_api_token && sudo chmod 0400 secrets/cloudflare_api_token
+sudo install -d -m 0755 secrets
+sudo bash -c '. deploy/readsecret.sh && write_secret secrets/cloudflare_api_token 10001 10001'
 ```
 
 Compose (not swarm) bind-mounts the file as it is on the host. So it must
 be readable by uid 10001, which owns it here, and by no one else. Then take
 `CLOUDFLARE_API_TOKEN=` out of `.env`.
+
+## Secret files: readsecret.sh
+
+A deploy reads and writes one-line secret files: this token, a site key's
+passphrase. `readsecret.sh` does both the same way on every site (Malorie,
+Dec 14, after a token pasted as a whole `.env` line and an emptied file cost
+an evening; General #7389, Errata's terms in #7395). Vendor it into
+`deploy/` byte for byte, with its sha256 in `VENDORED.json`, and source it.
+
+- `read_secret FILE VAR` puts FILE's value, cleaned, in the variable VAR.
+- `write_secret FILE UID GID` takes the value from stdin (asked for, unechoed,
+  on a terminal) and writes FILE at 0400, owned UID:GID.
+
+Both accept what an editor or a paste leaves around a value: trailing
+newlines or CRLFs, and spaces or tabs at either end. Both refuse, with
+Did / Expected / Got / Next and a length at most:
+- nothing, or only whitespace;
+- a `NAME=` line (base64 `=` padding is fine);
+- a value in quotes;
+- whitespace inside it.
+
+Neither prints the value, even under a caller's `set -x`. `write_secret`
+refuses before it touches the old file, writes `FILE.new` owner-only from
+the start, sets its owner, then renames it over FILE in the same folder.
+`test/readsecret.sh` is its tests.
 
 ## Releasing
 
