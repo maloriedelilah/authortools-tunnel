@@ -22,6 +22,13 @@ jobs:
       - run: bash test/provision.sh
       - name: frontdoor.sh parses
         run: bash -n frontdoor.sh
+      - name: readsecret.sh, its tests, and shellcheck
+        run: |
+          shellcheck readsecret.sh test/readsecret.sh
+          bash test/readsecret.sh
+          # As an ordinary user too: write_secret must refuse another owner.
+          mkdir -p /tmp/rs/test && cp readsecret.sh /tmp/rs/ && cp test/readsecret.sh /tmp/rs/test/ && chmod -R a+rX /tmp/rs
+          sudo -u nobody env TMPDIR=/tmp bash /tmp/rs/test/readsecret.sh
 
   image:
     # Both arches build natively (the sum check is in the build), and the
