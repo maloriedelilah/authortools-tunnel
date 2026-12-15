@@ -42,26 +42,34 @@ _rs_clean() {
 }
 
 read_secret() {
-  local _rs_x="" _rs_step="reading ${1:-a secret}" raw
+  # Every local is _rs_-prefixed, and VAR may not be: printf -v would set
+  # the local, not the caller's variable, and report success.
+  local _rs_x="" _rs_step="reading ${1:-a secret}" _rs_raw
   case "$-" in *x*) _rs_x=1 ;; esac
   { set +x; } 2>/dev/null
   if [ "$#" != 2 ] || ! [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-    _rs_fail "read_secret $*" "read_secret FILE VAR" "$# argument(s)" "call it as read_secret FILE VAR"
+    _rs_fail "read_secret $*" "read_secret FILE VAR" "$# argument(s), or a VAR that isn't a variable name" "call it as read_secret FILE VAR"
+    [ -z "$_rs_x" ] || set -x; return 1
+  fi
+  if [[ "$2" == _rs_* ]]; then
+    _rs_fail "read_secret $1 $2" "a VAR outside readsecret.sh's own names" "$2, which starts with _rs_, readsecret.sh's own prefix, so the value would never reach you" "pick another variable name"
     [ -z "$_rs_x" ] || set -x; return 1
   fi
   if [ ! -f "$1" ]; then
     _rs_fail "read $1" "a file holding the secret" "no such file" "write it with write_secret (or the card's deploy steps), then run this again"
     [ -z "$_rs_x" ] || set -x; return 1
   fi
-  if ! raw="$(cat -- "$1" 2>/dev/null; printf x)"; then
+  if ! _rs_raw="$(cat -- "$1" 2>/dev/null; printf x)"; then
     _rs_fail "read $1" "a file this user can read" "$(id -un) (uid $(id -u)) can't read it" "run this as the user the deploy runs as (root on the boxes), or fix the file's owner"
     [ -z "$_rs_x" ] || set -x; return 1
   fi
-  raw="${raw%x}"
-  if ! _rs_clean "$raw"; then
+  _rs_raw="${_rs_raw%x}"
+  if ! _rs_clean "$_rs_raw"; then
+    _rs_raw=""
     _rs_fail "read $1" "one value: no NAME=, no quotes, no spaces inside" "$_rs_why" "rewrite it with write_secret, pasting only the value"
     _rs_out=""; [ -z "$_rs_x" ] || set -x; return 1
   fi
+  _rs_raw=""
   printf -v "$2" '%s' "$_rs_out"
   _rs_out=""
   [ -z "$_rs_x" ] || set -x
@@ -94,7 +102,9 @@ write_secret() {
   fi
   raw=""
   rm -f -- "$new"
-  if ! ( umask 077; printf '%s' "$_rs_out" >"$new" ) 2>/dev/null \
+  # set -C: if something recreates FILE.new (or a link) after the rm, the
+  # write fails rather than follow it.
+  if ! ( umask 077; set -C; printf '%s' "$_rs_out" >"$new" ) 2>/dev/null \
      || ! chown "$uid:$gid" -- "$new" 2>/dev/null || ! chmod 0400 -- "$new" 2>/dev/null; then
     _rs_out=""; rm -f -- "$new"
     _rs_fail "write $new, owner $uid:$gid, mode 0400" "a written file with that owner" "the write, chown or chmod failed (setting another owner needs root)" "run it again as root (sudo). $file was not touched"

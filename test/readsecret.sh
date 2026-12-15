@@ -58,6 +58,15 @@ err="$(read_secret "$f" 'bad-name' 2>&1)" && fail "a bad variable name (accepted
 printf "CF_API_TOKEN=%s\n" "$SECRET" >"$f"; err="$(read_secret "$f" got 2>&1)"
 grep -q -- "$SECRET" <<<"$err" && fail "a NAME= refusal never prints the value" || pass "a NAME= refusal never prints the value"
 
+echo "read_secret refuses its own names for VAR (Errata, AA-188)"
+printf '%s\n' "$SECRET" >"$f"
+for v in _rs_out _rs_raw _rs_x; do
+  unset got; err="$(read_secret "$f" "$v" 2>&1)" && fail "VAR=$v (accepted)" || { grep -q "starts with _rs_" <<<"$err" && pass "VAR=$v: refused, by name" || fail "VAR=$v ($err)"; }
+done
+raw=""; read_secret "$f" raw 2>/dev/null && [ "$raw" = "$SECRET" ] && pass "VAR=raw reaches the caller" || fail "VAR=raw reaches the caller"
+file=""; read_secret "$f" file 2>/dev/null && [ "$file" = "$SECRET" ] && pass "VAR=file reaches the caller" || fail "VAR=file reaches the caller"
+v=""; read_secret "$f" v 2>/dev/null && [ "$v" = "$SECRET" ] && pass "VAR=v reaches the caller" || fail "VAR=v reaches the caller"
+
 echo "nothing under the caller's set -x"
 printf '%s\n' "$SECRET" >"$f"
 trace="$(bash -c '. "$1"; set -x; read_secret "$2" v; echo "len=${#v}"' _ "$here/readsecret.sh" "$f" 2>&1)"
