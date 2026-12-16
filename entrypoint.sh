@@ -519,15 +519,22 @@ is_hostname() {
   [ "${#1}" -le 253 ] || return 1
   printf '%s' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
 }
+# A refused value is never echoed whole: an API token pasted into the wrong
+# line of .env would otherwise land in `docker logs` (Errata, PLAT-154). Got
+# shows its first three characters and its length.
+masked() {
+  if [ "${#1}" -le 6 ]; then printf '%s characters (hidden)' "${#1}"
+  else printf "'%s…', %s characters (the rest hidden in case it's a token)" "$(printf '%s' "$1" | cut -c1-3)" "${#1}"; fi
+}
+is_hostname "$DOMAIN" || refuse "checking DOMAIN" "read DOMAIN (TUNNEL_DOMAIN in .env)" \
+  "a hostname, e.g. account.authortools.net" "$(masked "$DOMAIN")" \
+  "fix TUNNEL_DOMAIN in .env, then run ./deploy/ship.sh --tunnel."
 is_cf_id "$CF_ACCOUNT_ID" || refuse "checking CF_ACCOUNT_ID" "read CF_ACCOUNT_ID from .env" \
-  "Cloudflare's account id: 32 hex digits" "'${CF_ACCOUNT_ID}' (${#CF_ACCOUNT_ID} characters)" \
+  "Cloudflare's account id: 32 hex digits" "$(masked "$CF_ACCOUNT_ID")" \
   "copy the Account ID from the Cloudflare dashboard (the account's home page, right-hand column) into CF_ACCOUNT_ID in .env, then run ./deploy/ship.sh --tunnel."
 is_cf_id "$CF_ZONE_ID" || refuse "checking CF_ZONE_ID" "read CF_ZONE_ID from .env" \
-  "Cloudflare's zone id: 32 hex digits" "'${CF_ZONE_ID}' (${#CF_ZONE_ID} characters)" \
+  "Cloudflare's zone id: 32 hex digits" "$(masked "$CF_ZONE_ID")" \
   "copy the Zone ID from the Cloudflare dashboard (the zone's Overview page, right-hand column) for the zone ${DOMAIN} is in, into CF_ZONE_ID in .env, then run ./deploy/ship.sh --tunnel."
-is_hostname "$DOMAIN" || refuse "checking DOMAIN" "read DOMAIN (TUNNEL_DOMAIN in .env)" \
-  "a hostname, e.g. account.authortools.net" "'${DOMAIN}'" \
-  "fix TUNNEL_DOMAIN in .env, then run ./deploy/ship.sh --tunnel."
 
 # The guard: DOMAIN must be one of the names this deployment may serve.
 # Exact, case-insensitive match against the comma-separated list.

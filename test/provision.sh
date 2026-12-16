@@ -322,12 +322,16 @@ MOCK_FAIL="GET zones/$ZONE_ID raw" run "the zone lookup answers garbage: retries
 
 ZONE_OVERRIDE="not-a-zone-id" run "a malformed CF_ZONE_ID: refused before any call" "$D" "[$A]" "" refuse
 labels
-logs "Got shows the value" "^    Got:      'not-a-zone-id' \\(13 characters\\)\$"
+logs "Got shows only the start and the length" "^    Got:      'not…', 13 characters \\(the rest hidden in case it's a token\\)\$"
+if ! grep -q 'not-a-zone-id' "$work/log"; then pass "the whole value never reaches the log"; else fail "the whole value never reaches the log"; fi
 check "no Cloudflare call at all" '.calls | length == 0'
 ACCT_OVERRIDE="0123456789abcdef0123456789abcde" run "a CF_ACCOUNT_ID one digit short: refused" "$D" "[$A]" "" refuse
-logs "Got counts the characters" "(31 characters)"
+logs "Got counts the characters" "31 characters"
 run "a DOMAIN that isn't a hostname: refused" "account..authortools.net" "[$A]" "" refuse
-logs "Got shows it" "^    Got:      'account..authortools.net'\$"
+logs "Got shows the start and the length" "^    Got:      'acc…', 24 characters"
+EXTRA="CLOUDFLARE_API_TOKEN=test-token" run "an API token pasted as the domain: refused, and never logged" "Xyz-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab" "[$A]" "" refuse
+if ! grep -qi 'AbCdEfGhIj' "$work/log"; then pass "the pasted token never reaches the log"; else fail "the pasted token never reaches the log"; sed 's/^/       /' "$work/log"; fi
+check "no Cloudflare call at all" '.calls | length == 0'
 
 ZONE_OVERRIDE="  FEDCBA9876543210FEDCBA9876543210
 " ACCT_OVERRIDE=" 0123456789ABCDEF0123456789ABCDEF " run "ids with spaces, a newline and capitals still work" "  Account.AuthorTools.net.
