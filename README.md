@@ -8,13 +8,23 @@ one place to fix. Before this, 14 repos each built their own.
 | File | What it is |
 |---|---|
 | `Dockerfile` | Pinned alpine and cloudflared (both arch sums checked), runs as uid 10001 |
-| `entrypoint.sh` | Provisions the tunnel, ingress and DNS from inside the container, with every guard checked before the first write, then runs cloudflared |
+| `entrypoint.sh` | Run-only: runs the connector from the tunnel's run token alone. Provisioning: makes the tunnel, ingress and DNS from inside the container, with every guard checked before the first write, then runs cloudflared |
 | `healthcheck.sh` | Healthy means cloudflared holds a connection to the edge |
-| `compose.example.yml` | The A/B front door a site copies into its compose file |
+| `compose.run-only.example.yml` | The A/B front door in run-only mode, the target for every site |
+| `compose.example.yml` | The A/B front door in provisioning mode (an API token on the box) |
 | `frontdoor.sh` | Rolls Caddy and the tunnel one pair at a time; sites vendor it into `deploy/` |
 | `test/` | The entrypoint against a mock Cloudflare API |
 
 ## What the image does
+
+It runs in one of two modes, and a box sets one or the other, never both:
+
+- **Run-only** (`TUNNEL_RUN_TOKEN_FILE`, PLAT-151): the box holds only its
+  tunnel's run token. That's the target for every site (`standards:tunnel`,
+  PLAT-146 C). See [Run-only mode](#run-only-mode).
+- **Provisioning** (`CLOUDFLARE_API_TOKEN_FILE`): the box holds a Cloudflare
+  API token and makes its own tunnel, ingress and DNS. Everything below
+  this list describes this mode.
 
 - **It provisions everything itself.** Given an API token it creates the
   named tunnel, pushes its ingress, makes `DOMAIN` its CNAME (an existing A
@@ -36,7 +46,7 @@ one place to fix. Before this, 14 repos each built their own.
 - **It's hardened (KS-31):**
   - the API token comes from a file (`CLOUDFLARE_API_TOKEN_FILE`), never the
     environment, so `docker inspect` and `compose config` never show it;
-  - the run token goes to cloudflared as `--token-file`, a 0600 file on the
+  - the run token goes to cloudflared as `--token-file`, a 0400 file on the
     container's tmpfs;
   - it runs as uid 10001, read-only, with every capability dropped.
 - **A/B:** the B connector sets `TUNNEL_CREATE=0`, so on a fresh box it
@@ -81,6 +91,77 @@ sudo chown 10001:10001 secrets/cloudflare_api_token && sudo chmod 0400 secrets/c
 Compose (not swarm) bind-mounts the file as it is on the host. So it must
 be readable by uid 10001, which owns it here, and by no one else. Then take
 `CLOUDFLARE_API_TOKEN=` out of `.env`.
+
+## Run-only mode
+
+The box holds the tunnel's **run token** and nothing else from Cloudflare.
+A run token can run its one tunnel and do nothing more: it can't read or
+change ingress, DNS or any other tunnel. So a leaked run token lets someone
+answer for that one tunnel until it's rotated, where a leaked API token can
+rewrite the whole zone.
+
+**What the connector does:**
+- reads the token from `TUNNEL_RUN_TOKEN_FILE` and checks that it's a run
+  token (base64 of Cloudflare's `{"a", "t", "s"}`). An API token pasted in
+  by mistake, a cut-off paste, an empty or unreadable file, or a box that
+  also has `CLOUDFLARE_API_TOKEN_FILE` (or `CLOUDFLARE_API_TOKEN`) is
+  refused with Did / Expected / Got / Next;
+- drops spaces and line ends from the file, so an editor's newline or a
+  wrapped paste still works;
+- makes **no** Cloudflare API call, and logs the tunnel id it's running;
+- hands cloudflared a 0400 copy on the tmpfs as `--token-file`.
+
+`DRY_RUN=1` exits 0 with the tunnel id, or 3 with the reason. `frontdoor.sh`
+uses it the same way as in provisioning mode. Both connectors of the A/B
+pair use the same token (one tunnel, two connectors), so `TUNNEL_CREATE`
+doesn't apply.
+
+### Where ingress and DNS are changed now
+
+**Centrally, never from the box.** In this mode the connector can't see or
+change which hosts the tunnel serves, or their DNS, and it doesn't check
+`TUNNEL_ALLOWED`. That check belongs to whoever makes the tunnel.
+- **Once Prime makes tunnels (PLAT-146),** a change to a site's hosts is a
+  change to the site's settings there.
+- **Until then,** the account owner makes it in the Cloudflare dashboard:
+  Zero Trust → Networks → Tunnels → the tunnel → Public Hostnames. The CNAME
+  for a new host is added in the same place.
+
+Never put an API token back on a box to add or change a host. A run-only
+box with an API token as well is refused.
+
+### Moving a site to run-only
+
+The tunnel stays the same: same id, same ingress, same DNS. Only what the box
+holds changes.
+1. **Get the run token.** In the Cloudflare dashboard, open Zero Trust →
+   Networks → Tunnels → the site's tunnel → Configure, and copy the token
+   from the install command (the long string after `--token` or
+   `service install`).
+2. **Write it to the box,** beside the compose file:
+   ```sh
+   umask 077; mkdir -p secrets
+   IFS= read -rs TOKEN && printf '%s\n' "$TOKEN" > secrets/tunnel_run_token && unset TOKEN
+   sudo chown 10001:10001 secrets/tunnel_run_token && sudo chmod 0400 secrets/tunnel_run_token
+   ```
+3. **Compose:** change the tunnel services to match
+   `compose.run-only.example.yml`. Use the `tunnel_run_token` secret and
+   `TUNNEL_RUN_TOKEN_FILE`, and take out the `cloudflare_api_token` secret,
+   `CLOUDFLARE_API_TOKEN_FILE`, `CF_ACCOUNT_ID`, `CF_ZONE_ID`, `DOMAIN`,
+   `TUNNEL_NAME`, `TUNNEL_ALLOWED`, `TUNNEL_CREATE` and `TUNNEL_TAKEOVER`.
+4. **platform.json:** list `{"name": "tunnel_run_token", "services":
+   ["tunnel", "tunnel-b"]}` under `secret_files` in place of
+   `cloudflare_api_token`.
+5. **CI:** check the tunnel services the way this repo's `compose` job checks
+   the run-only example. The environment is exactly
+   `TUNNEL_RUN_TOKEN_FILE`, and `tunnel_run_token` is the only secret.
+6. **Ship** with `./deploy/ship.sh --tunnel`. The dry run names the tunnel,
+   and the pairs roll one at a time.
+7. **Then take the API token off the box:**
+   - delete `secrets/cloudflare_api_token` and any `CLOUDFLARE_API_TOKEN`
+     or `CF_*` lines in `.env`;
+   - revoke that API token in Cloudflare (My Profile → API Tokens), unless
+     another box still uses it.
 
 ## Releasing
 

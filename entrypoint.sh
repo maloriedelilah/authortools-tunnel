@@ -21,6 +21,16 @@
 # connection to the edge, so `docker compose ps` shows the tunnel's state
 # apart from Caddy's.
 #
+# Two modes:
+#   - run-only (PLAT-151, the target: standards:tunnel, PLAT-146 C): the box
+#     holds only its tunnel's run token, in TUNNEL_RUN_TOKEN_FILE. Nothing is
+#     provisioned and no Cloudflare API call is made; the tunnel, its ingress
+#     and its DNS are made centrally (Prime), and this only runs the
+#     connector. See "Run-only mode" below.
+#   - provisioning (today's): the box holds an API token and makes its own
+#     tunnel, ingress and DNS, as described in the rest of this header.
+# A box sets one or the other, never both.
+#
 # Required: CF_ACCOUNT_ID, CF_ZONE_ID, DOMAIN, and the API token. With any of
 # the first three blank this idles — a laptop run has no tunnel and nothing to
 # restart — and the health check reports fine.
@@ -340,6 +350,103 @@ unset CLOUDFLARE_API_TOKEN
 CLOUDFLARE_API_TOKEN="${tok:-}"
 tok=
 
+# start_connector: hand cloudflared the run token in RUN_TOKEN and become it.
+# exec: cloudflared is PID 1, so its exit is the container's exit and Docker
+# restarts it (and re-runs this script, which is idempotent). cloudflared
+# reconnects through network trouble on its own; this covers the rest.
+# It gets only the run token, from a 0400 file on the tmpfs (--token-file),
+# never in its environment or argv, and never the API token or the account and
+# zone ids. TUNNEL_TOKEN must not be set at all: cloudflared prefers it to the
+# file.
+start_connector() {
+  echo "[cf] starting connector..."
+  CLOUDFLARE_API_TOKEN=
+  unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_TOKEN_FILE CF_ACCOUNT_ID CF_ZONE_ID TUNNEL_TOKEN TUNNEL_TOKEN_FILE TUNNEL_RUN_TOKEN_FILE
+  mkdir -p "$(dirname "$TOKEN_FILE")" || refuse "writing the run token" "mkdir -p $(dirname "$TOKEN_FILE")" \
+    "a folder on the container's tmpfs" "mkdir failed" "check the tunnel service's tmpfs for /run in the compose file, then run ./deploy/ship.sh --tunnel."
+  rm -f "$TOKEN_FILE" 2>/dev/null
+  ( umask 077; printf '%s' "$RUN_TOKEN" >"$TOKEN_FILE" && chmod 0400 "$TOKEN_FILE" ) || refuse "writing the run token" "write $TOKEN_FILE" \
+    "a 0400 file on the container's tmpfs" "the write failed" "check the tunnel service's tmpfs for /run in the compose file, then run ./deploy/ship.sh --tunnel."
+  RUN_TOKEN=
+  # --grace-period: on SIGTERM cloudflared drains its requests for up to 30 s
+  # (compose gives it stop_grace_period: 40s), so frontdoor.sh can replace one
+  # connector of an A/B pair while the other serves.
+  exec cloudflared tunnel --no-autoupdate --grace-period 30s --metrics "$METRICS" run --token-file "$TOKEN_FILE"
+}
+
+# --- Run-only mode (PLAT-151) ---------------------------------------------
+#
+# TUNNEL_RUN_TOKEN_FILE names a file holding the tunnel's run token (the
+# compose secret tunnel_run_token, at /run/secrets/tunnel_run_token). That
+# token can run this one tunnel and do nothing else at Cloudflare: it can't
+# read or change ingress, DNS or any other tunnel. So in this mode:
+#   - a box that also has an API token (CLOUDFLARE_API_TOKEN_FILE, or
+#     CLOUDFLARE_API_TOKEN in the environment) is refused, so a box never
+#     quietly holds both kinds;
+#   - the file must exist, be readable and hold a run token: base64 of
+#     Cloudflare's {"a": account, "t": tunnel id, "s": secret}. Anything else
+#     (an API token pasted in by mistake, a cut-off paste) is refused;
+#   - nothing is provisioned. The tunnel's ingress and DNS were set where it
+#     was made (Prime, PLAT-146), and changes to them are made there, never
+#     by putting an API token back on the box. TUNNEL_ALLOWED can't be
+#     checked against the ingress without the API; that check belongs to
+#     whoever made the tunnel. TUNNEL_NAME, TUNNEL_ALLOWED, DOMAIN,
+#     CF_ACCOUNT_ID, CF_ZONE_ID, TUNNEL_CREATE and TUNNEL_TAKEOVER are unused;
+#   - both connectors of an A/B pair use the same run token: one tunnel,
+#     two connectors.
+# Whitespace and line ends anywhere in the file are dropped (a run token
+# holds none), so an editor's trailing newline or a wrapped paste still
+# works.
+if [ -n "${TUNNEL_RUN_TOKEN_FILE:-}" ]; then
+  if [ -n "$CLOUDFLARE_API_TOKEN" ] || [ -n "${CLOUDFLARE_API_TOKEN_FILE:-}" ]; then
+    if [ -n "${CLOUDFLARE_API_TOKEN_FILE:-}" ]; then both=CLOUDFLARE_API_TOKEN_FILE; else both="CLOUDFLARE_API_TOKEN (in the environment)"; fi
+    CLOUDFLARE_API_TOKEN=
+    refuse "choosing the tunnel's mode" "read the tunnel service's environment" \
+      "one kind of token: TUNNEL_RUN_TOKEN_FILE (run-only) or CLOUDFLARE_API_TOKEN_FILE (provisioning)" \
+      "both: TUNNEL_RUN_TOKEN_FILE and ${both}" \
+      "a run-only box holds only its run token. Take CLOUDFLARE_API_TOKEN_FILE and the cloudflare_api_token secret out of the compose file (and CLOUDFLARE_API_TOKEN out of .env), delete secrets/cloudflare_api_token from the box, revoke that API token at Cloudflare if nothing else uses it, then run ./deploy/ship.sh --tunnel."
+  fi
+  run_problem=""
+  if [ ! -e "$TUNNEL_RUN_TOKEN_FILE" ]; then
+    run_problem="no file at ${TUNNEL_RUN_TOKEN_FILE}"
+  elif ! RUN_TOKEN=$(cat "$TUNNEL_RUN_TOKEN_FILE" 2>/dev/null); then
+    run_problem="${TUNNEL_RUN_TOKEN_FILE} exists but this container's user (uid $(id -u)) can't read it"
+  else
+    RUN_TOKEN=$(printf '%s' "$RUN_TOKEN" | tr -d ' \t\r\n')
+    [ -n "$RUN_TOKEN" ] || run_problem="${TUNNEL_RUN_TOKEN_FILE} is empty"
+  fi
+  if [ -z "$run_problem" ]; then
+    # base64 without its padding is common in a paste; put it back first.
+    padded="$RUN_TOKEN"
+    case $(( ${#padded} % 4 )) in 2) padded="${padded}==" ;; 3) padded="${padded}=" ;; esac
+    RUN_TUNNEL=$(printf '%s' "$padded" | jq -Rr 'try (@base64d | fromjson
+      | if (.a | type) == "string" and (.t | type) == "string" and (.s | type) == "string"
+           and (.a | length) > 0 and (.t | test("^[0-9a-fA-F-]{8,64}$")) and (.s | length) > 0
+        then .t else empty end) catch empty' 2>/dev/null)
+    padded=
+    [ -n "$RUN_TUNNEL" ] || run_problem="${TUNNEL_RUN_TOKEN_FILE} doesn't hold a tunnel run token (base64 of {\"a\", \"t\", \"s\"}); it may be an API token or a cut-off paste"
+  fi
+  if [ -n "$run_problem" ]; then
+    RUN_TOKEN=
+    refuse "reading the tunnel's run token" "read TUNNEL_RUN_TOKEN_FILE (${TUNNEL_RUN_TOKEN_FILE})" \
+      "the tunnel's run token, in a file only this container's user can read" "$run_problem" \
+      "write the run token to secrets/tunnel_run_token beside the compose file (Prime does this for a granted secret_files entry; by hand: authortools-tunnel README, \"Run-only mode\"), readable by uid 10001 and no one else, then run ./deploy/ship.sh --tunnel."
+  fi
+  echo "[cf] run-only: tunnel ${RUN_TUNNEL}, from its run token. No Cloudflare API calls: this box can't read or change the tunnel's ingress or DNS, and doesn't check TUNNEL_ALLOWED. Both are set where the tunnel was made (Prime, PLAT-146)."
+  unused=""
+  for v in CF_ACCOUNT_ID CF_ZONE_ID DOMAIN TUNNEL_NAME TUNNEL_ALLOWED TUNNEL_CREATE TUNNEL_TAKEOVER; do
+    eval "val=\${$v:-}"
+    [ -n "$val" ] && unused="$unused $v"
+  done
+  [ -n "$unused" ] && printf '%s\n' "[cf] run-only: not used here:${unused}"
+  if [ "$DRY_RUN" = "1" ]; then
+    RUN_TOKEN=
+    echo "[cf] DRY RUN ok: would run tunnel ${RUN_TUNNEL} from its run token (run-only)"
+    exit 0
+  fi
+  start_connector
+fi
+
 if [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_ZONE_ID" ] || [ -z "$DOMAIN" ] \
    || { [ -z "$CLOUDFLARE_API_TOKEN" ] && [ -z "$api_token_problem" ] && [ -z "${CLOUDFLARE_API_TOKEN_FILE:-}" ]; }; then
   echo "[cf] Cloudflare API vars not fully set — no tunnel; idling"
@@ -386,21 +493,4 @@ while :; do
   [ "$delay" -gt 300 ] && delay=300
 done
 
-# exec: cloudflared is PID 1, so its exit is the container's exit and Docker
-# restarts it (and re-runs provisioning, which is idempotent). cloudflared
-# reconnects through network trouble on its own; this covers the rest.
-# It gets only the run token, from a 0600 file on the tmpfs (--token-file), never
-# in its environment or argv, and never the API token or the account and zone
-# ids. TUNNEL_TOKEN must not be set at all: cloudflared prefers it to the file.
-echo "[cf] starting connector..."
-CLOUDFLARE_API_TOKEN=
-unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_TOKEN_FILE CF_ACCOUNT_ID CF_ZONE_ID TUNNEL_TOKEN TUNNEL_TOKEN_FILE
-mkdir -p "$(dirname "$TOKEN_FILE")" || refuse "writing the run token" "mkdir -p $(dirname "$TOKEN_FILE")" \
-  "a folder on the container's tmpfs" "mkdir failed" "check the tunnel service's tmpfs for /run in the compose file, then run ./deploy/ship.sh --tunnel."
-( umask 077; printf '%s' "$RUN_TOKEN" >"$TOKEN_FILE" ) || refuse "writing the run token" "write $TOKEN_FILE" \
-  "a 0600 file on the container's tmpfs" "the write failed" "check the tunnel service's tmpfs for /run in the compose file, then run ./deploy/ship.sh --tunnel."
-RUN_TOKEN=
-# --grace-period: on SIGTERM cloudflared drains its requests for up to 30 s
-# (compose gives it stop_grace_period: 40s), so frontdoor.sh can replace one
-# connector of an A/B pair while the other serves.
-exec cloudflared tunnel --no-autoupdate --grace-period 30s --metrics "$METRICS" run --token-file "$TOKEN_FILE"
+start_connector
