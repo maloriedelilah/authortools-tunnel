@@ -126,7 +126,7 @@ check "the tunnel is created as authortools-account" '[.calls[] | select(.method
 if grep -q -- "--grace-period 30s" "$work/cf.args"; then pass "cloudflared drains for 30 s on SIGTERM (--grace-period), so a pair can roll"; else fail "cloudflared gets --grace-period 30s: $(cat "$work/cf.args")"; fi
 if grep -q -- "run --token-file $work/run/tunnel/token\$" "$work/cf.args"; then pass "cloudflared gets the run token as --token-file (KS-31)"; else fail "cloudflared gets the run token as --token-file (KS-31): $(cat "$work/cf.args")"; fi
 if [ "$(cat "$work/run/tunnel/token" 2>/dev/null)" = run-token ]; then pass "the token file holds the run token"; else fail "the token file holds the run token"; fi
-if [ "$(stat -c %a "$work/run/tunnel/token" 2>/dev/null)" = 600 ]; then pass "the token file is 0600"; else fail "the token file is 0600 ($(stat -c %a "$work/run/tunnel/token" 2>/dev/null))"; fi
+if [ "$(stat -c %a "$work/run/tunnel/token" 2>/dev/null)" = 400 ]; then pass "the token file is 0400"; else fail "the token file is 0400 ($(stat -c %a "$work/run/tunnel/token" 2>/dev/null))"; fi
 if ! grep -q -E '^TUNNEL_TOKEN(_FILE)?=' "$work/cf.env"; then pass "no TUNNEL_TOKEN in cloudflared's environment (it would win over the file)"; else fail "no TUNNEL_TOKEN in cloudflared's environment"; grep TUNNEL_TOKEN "$work/cf.env" | sed 's/^/       /'; fi
 if ! grep -q 'run-token' "$work/cf.args"; then pass "the run token is not on cloudflared's command line"; else fail "the run token is not on cloudflared's command line: $(cat "$work/cf.args")"; fi
 if ! grep -q -E '^(CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_TOKEN_FILE|CF_ACCOUNT_ID|CF_ZONE_ID)=' "$work/cf.env" && ! grep -q 'test-token' "$work/cf.env"; then
@@ -291,6 +291,103 @@ if grep -q "waiting for the A connector" "$work/log"; then pass "B says it's wai
 EXTRA="TUNNEL_CREATE=0" run "the B connector once A has made the tunnel: joins it" "$D" "[$OURS]" "$KEEP"
 check "B reused A's tunnel (no create)" '[.calls[] | select(.method == "POST" and (.path | endswith("/cfd_tunnel")))] | length == 0'
 check "B left the CNAME pointing at that tunnel" "$one_cname"
+
+
+# --- Run-only mode (PLAT-151) ----------------------------------------------
+# The box holds only its tunnel's run token. Nothing is provisioned, so no
+# mock is needed: CF_API points at a closed port, and any call would show in
+# the log as a failure. A run token is base64 of {"a","t","s"}.
+TUN_ID="6ff3a2b1-1111-2222-3333-444455556666"
+RT="$(printf '{"a":"acct","t":"%s","s":"c2VjcmV0LXNlY3JldA=="}' "$TUN_ID" | base64 -w0)"
+RT_BARE="${RT%%=*}"   # the same token with its base64 padding cut off
+# run_only NAME FILE_CONTENT|- EXPECT [start|refuse|dry0|dry3]; extra env in $EXTRA.
+# "-" means no file at all. The API token must not be set (TOKEN_ENV= by default here).
+run_only() {
+  echo "$1"
+  local expect="${3:-start}" limit=8 dry="" f="$work/run_token"
+  case "$expect" in dry*) dry="DRY_RUN=1" ;; refuse) limit=3 ;; esac
+  rm -f "$work/cf.args" "$work/cf.env" "$f"; rm -rf "$work/run"; mkdir -p "$work/run"
+  [ "$2" != "-" ] && printf '%s' "$2" >"$f"
+  env -u CLOUDFLARE_API_TOKEN CF_API="http://127.0.0.1:9" TUNNEL_RUN_TOKEN_FILE="$f" \
+    TUNNEL_TOKEN_PATH="$work/run/tunnel/token" TUNNEL_TOKEN=stale-env-token ${EXTRA:-} \
+    CLOUDFLARED_OUT="$work/cf" PATH="$work/bin:$PATH" $dry \
+    timeout "$limit" sh "$entry" >"$work/log" 2>&1
+  rc=$?
+  case "$expect" in
+    start)
+      if [ "$rc" = 0 ] && [ -f "$work/cf.args" ]; then pass "starts cloudflared"; else fail "starts cloudflared (rc=$rc)"; sed 's/^/       /' "$work/log"; fi ;;
+    refuse)
+      if [ "$rc" = 124 ] && [ ! -f "$work/cf.args" ] && grep -q "REFUSED" "$work/log"; then pass "refuses, says why, and never starts cloudflared"; else fail "refuses (rc=$rc)"; sed 's/^/       /' "$work/log"; fi ;;
+    dry*)
+      want="${expect#dry}"
+      if [ "$rc" = "$want" ] && [ ! -f "$work/cf.args" ]; then pass "dry run exits $want and never starts cloudflared"; else fail "dry run exits $want (rc=$rc)"; sed 's/^/       /' "$work/log"; fi ;;
+  esac
+  if ! grep -qE '\[cf\] (resolving|fetching|pushing|upserting|creating|enabling)|ERROR' "$work/log"; then pass "makes no Cloudflare API call"; else fail "makes no Cloudflare API call"; sed 's/^/       /' "$work/log"; fi
+  if ! grep -qF "$RT_BARE" "$work/log" && ! grep -q 'c2VjcmV0' "$work/log"; then pass "the run token never reaches the log"; else fail "the run token never reaches the log"; fi
+}
+
+EXTRA="TUNNEL_NAME=confluence TUNNEL_ALLOWED=confluence.soyarma.net,rooms.soyarma.net" run_only "run-only: the run token alone starts the connector" "$RT"
+if grep -q -- "run --token-file $work/run/tunnel/token\$" "$work/cf.args"; then pass "cloudflared gets the run token as --token-file"; else fail "cloudflared gets --token-file: $(cat "$work/cf.args")"; fi
+if [ "$(cat "$work/run/tunnel/token" 2>/dev/null)" = "$RT" ]; then pass "the token file holds the run token"; else fail "the token file holds the run token"; fi
+if [ "$(stat -c %a "$work/run/tunnel/token" 2>/dev/null)" = 400 ]; then pass "the token file is 0400"; else fail "the token file is 0400"; fi
+if ! grep -q -E '^(TUNNEL_TOKEN|TUNNEL_TOKEN_FILE|TUNNEL_RUN_TOKEN_FILE|CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_TOKEN_FILE)=' "$work/cf.env" && ! grep -qF "$RT_BARE" "$work/cf.env"; then
+  pass "cloudflared's environment has no token and no token path"; else fail "cloudflared's environment has no token"; grep -E 'TOKEN' "$work/cf.env" | sed 's/^/       /'; fi
+if ! grep -qF "$RT_BARE" "$work/cf.args"; then pass "the run token is not on cloudflared's command line"; else fail "the run token is not on cloudflared's command line"; fi
+logs "says which tunnel, and that ingress and DNS are set centrally" "^\[cf\] run-only: tunnel $TUN_ID, from its run token\. No Cloudflare API calls"
+logs "names the settings it doesn't use" '^\[cf\] run-only: not used here: TUNNEL_NAME TUNNEL_ALLOWED$'
+
+run_only "run-only: a trailing newline, spaces and a wrapped paste are dropped" "  ${RT:0:20}
+${RT:20}  
+"
+if [ "$(cat "$work/run/tunnel/token" 2>/dev/null)" = "$RT" ]; then pass "the token file holds the token without the whitespace"; else fail "the token file holds the token without the whitespace"; fi
+
+run_only "run-only: the token without its base64 padding" "$RT_BARE"
+if [ "$(cat "$work/run/tunnel/token" 2>/dev/null)" = "$RT_BARE" ]; then pass "cloudflared gets the token as written"; else fail "cloudflared gets the token as written"; fi
+
+printf 'api-token\n' >"$work/api_token_too"
+EXTRA="CLOUDFLARE_API_TOKEN_FILE=$work/api_token_too" run_only "run-only with an API token file too: refused (a box holds one kind)" "$RT" refuse
+labels
+logs "Got names both" '^    Got:      both: TUNNEL_RUN_TOKEN_FILE and CLOUDFLARE_API_TOKEN_FILE$'
+logs "Next says to take the API token off the box" '^    Next:     a run-only box holds only its run token'
+EXTRA="CLOUDFLARE_API_TOKEN=api-token" run_only "run-only with an API token in the environment: refused" "$RT" refuse
+logs "Got names the environment" '^    Got:      both: TUNNEL_RUN_TOKEN_FILE and CLOUDFLARE_API_TOKEN \(in the environment\)$'
+if ! grep -q 'api-token' "$work/log"; then pass "the API token never reaches the log"; else fail "the API token never reaches the log"; fi
+EXTRA="CLOUDFLARE_API_TOKEN_FILE=$work/api_token_too" run_only "the same, as ship.sh --tunnel's dry run: exit 3" "$RT" dry3
+
+run_only "run-only, no file: refused" - refuse
+labels
+logs "Got names the missing file" "^    Got:      no file at $work/run_token\$"
+logs "Next says how to write it" '^    Next:     write the run token to secrets/tunnel_run_token'
+run_only "run-only, no file, dry run: exit 3, so the running connector stays" - dry3
+
+run_only "run-only, an empty file: refused" "
+" refuse
+logs "Got says it's empty" "is empty\$"
+
+run_only "run-only, an API token pasted into the run token file: refused" "Xyz-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab" refuse
+logs "Got says it isn't a run token" "doesn't hold a tunnel run token"
+if ! grep -q 'Xyz-AbCdEf' "$work/log"; then pass "what was in the file never reaches the log"; else fail "what was in the file never reaches the log"; fi
+
+run_only "run-only, a cut-off paste: refused" "${RT:0:30}" refuse
+logs "Got says it isn't a run token" "doesn't hold a tunnel run token"
+
+WRONG="$(printf '{"a":"acct","t":"%s"}' "$TUN_ID" | base64 -w0)"
+run_only "run-only, JSON with no secret: refused" "$WRONG" refuse
+
+if [ "$(id -u)" != 0 ]; then
+  echo "run-only, a file this user can't read: refused"
+  rm -f "$work/cf.args"; rm -rf "$work/run"; mkdir -p "$work/run"
+  printf '%s' "$RT" >"$work/run_token"; chmod 000 "$work/run_token"
+  env -u CLOUDFLARE_API_TOKEN TUNNEL_RUN_TOKEN_FILE="$work/run_token" TUNNEL_TOKEN_PATH="$work/run/tunnel/token" \
+    CLOUDFLARED_OUT="$work/cf" PATH="$work/bin:$PATH" timeout 3 sh "$entry" >"$work/log" 2>&1
+  rc=$?
+  if [ "$rc" = 124 ] && [ ! -f "$work/cf.args" ] && grep -q "REFUSED" "$work/log"; then pass "refuses, and never starts cloudflared"; else fail "refuses (rc=$rc)"; sed 's/^/       /' "$work/log"; fi
+  logs "Got says it can't be read" "can't read it"
+  chmod 600 "$work/run_token"
+fi
+
+run_only "run-only dry run: says which tunnel it would run, exits 0" "$RT" dry0
+logs "says it would run the tunnel" "^\[cf\] DRY RUN ok: would run tunnel $TUN_ID from its run token \(run-only\)\$"
 
 # The health check's failure output (Docker keeps it in .State.Health).
 echo "health check"

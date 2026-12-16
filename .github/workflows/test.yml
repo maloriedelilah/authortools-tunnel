@@ -61,6 +61,26 @@ jobs:
           rc=$?
           set -e
           test "$rc" = 3
+      - name: Run-only mode, as a site runs it (PLAT-151)
+        run: |
+          img="$(docker build -q --build-arg TARGETARCH=${{ matrix.arch }} .)"
+          hard="--read-only --tmpfs /run:size=1m,uid=10001,gid=10001 --cap-drop ALL --security-opt no-new-privileges:true"
+          d="$RUNNER_TEMP/rt"; mkdir -p "$d"
+          printf '{"a":"acct","t":"6ff3a2b1-1111-2222-3333-444455556666","s":"c2VjcmV0"}' | base64 -w0 >"$d/tunnel_run_token"
+          printf 'api-token\n' >"$d/cloudflare_api_token"
+          chmod 0444 "$d/tunnel_run_token" "$d/cloudflare_api_token"
+          # The run token alone: the dry run names the tunnel and exits 0.
+          docker run --rm $hard -v "$d:/run/secrets:ro" -e DRY_RUN=1 \
+            -e TUNNEL_RUN_TOKEN_FILE=/run/secrets/tunnel_run_token "$img" | tee "$RUNNER_TEMP/ro.log"
+          grep -q "would run tunnel 6ff3a2b1-1111-2222-3333-444455556666" "$RUNNER_TEMP/ro.log"
+          # Both kinds of token on one box: refused (exit 3).
+          set +e
+          docker run --rm $hard -v "$d:/run/secrets:ro" -e DRY_RUN=1 \
+            -e TUNNEL_RUN_TOKEN_FILE=/run/secrets/tunnel_run_token \
+            -e CLOUDFLARE_API_TOKEN_FILE=/run/secrets/cloudflare_api_token "$img"
+          rc=$?
+          set -e
+          test "$rc" = 3
 
   compose:
     # The example front door every site copies: hardened, the token a
@@ -85,6 +105,20 @@ jobs:
               and (.image | test("@sha256:"))' >/dev/null || { echo "$svc is not hardened as required"; exit 1; }
           done
           printf '%s' "$cfg" | jq -e '.services["tunnel-b"].environment.TUNNEL_CREATE == "0" and (.services.tunnel.environment.TUNNEL_CREATE == null)' >/dev/null
+          # Run-only (PLAT-151): hardened the same way, the run token as a
+          # secret, and nothing on the box that could call Cloudflare's API.
+          mkdir -p secrets && : > secrets/tunnel_run_token
+          ro="$(docker compose -f compose.run-only.example.yml config --no-interpolate --format json 2>/dev/null || docker compose -f compose.run-only.example.yml config --format json)"
+          for svc in tunnel tunnel-b; do
+            printf '%s' "$ro" | jq -e --arg s "$svc" '.services[$s]
+              | .read_only == true and .cap_drop == ["ALL"]
+              and ((.security_opt // []) | index("no-new-privileges:true") != null)
+              and .environment == {"TUNNEL_RUN_TOKEN_FILE": "/run/secrets/tunnel_run_token"}
+              and ([.secrets[].source] == ["tunnel_run_token"])
+              and ([.tmpfs[] | select(startswith("/run:"))] | length == 1)
+              and (.image | test("@sha256:"))' >/dev/null || { echo "run-only $svc is not as required"; exit 1; }
+          done
+          printf '%s' "$ro" | jq -e '(.secrets | keys) == ["tunnel_run_token"]' >/dev/null || { echo "run-only declares a secret other than tunnel_run_token"; exit 1; }
 
   # The one check main's ruleset requires (standards:changes). It passes only
   # when every job above passed.

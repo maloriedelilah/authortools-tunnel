@@ -1,0 +1,63 @@
+# The front door in run-only mode (PLAT-151): the same A/B pair as
+# compose.example.yml, but the box holds only its tunnel's run token. That
+# token runs this one tunnel and can do nothing else at Cloudflare. There is
+# no API token, account id, zone id or domain here: the tunnel, its ingress
+# and its DNS are made centrally (Prime, PLAT-146), and changes to them are
+# made there too. This is the target for every site (standards:tunnel).
+#
+# The image is named by version AND digest (standards:images); the release
+# notes in authortools-tunnel give both. Never `build:` a tunnel in a site.
+
+x-tunnel: &tunnel
+  # CHANGE: the version and digest from the latest release notes.
+  image: ghcr.io/maloriedelilah/tunnel:2026.12.0-2@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  restart: unless-stopped
+  # cloudflared drains for up to 30 s (--grace-period); Docker waits 40.
+  stop_grace_period: 40s
+  # Hardened (KS-31): the image runs as uid 10001; nothing can write outside
+  # the two tmpfs mounts (the run token's copy goes to /run/tunnel/token).
+  read_only: true
+  tmpfs:
+    - /run:size=1m,mode=0700,uid=10001,gid=10001
+    - /tmp:size=8m,mode=0700,uid=10001,gid=10001
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 200
+  mem_limit: 256m
+  # The run token is a file, never env: the compose secret below, which
+  # platform.json lists under secret_files (Prime writes it once granted).
+  # Both connectors use the same token: one tunnel, two connectors.
+  secrets: [tunnel_run_token]
+  environment:
+    TUNNEL_RUN_TOKEN_FILE: /run/secrets/tunnel_run_token
+
+services:
+  # In run-only mode the connector doesn't push ingress, so CADDY_SVC isn't
+  # read here: the tunnel's ingress (set centrally) names the service each
+  # host goes to, e.g. http://caddy:8080. Each connector reaches its own
+  # pair's Caddy under that name through its own network, as in
+  # compose.example.yml.
+  tunnel:
+    <<: *tunnel
+    depends_on:
+      caddy:
+        condition: service_healthy
+    networks: [front_a]
+
+  tunnel-b:
+    <<: *tunnel
+    depends_on:
+      caddy-b:
+        condition: service_healthy
+    networks: [front_b]
+
+  # caddy and caddy-b: the site's own Caddy service, twice, exactly as in
+  # compose.example.yml.
+
+secrets:
+  tunnel_run_token:
+    file: ./secrets/tunnel_run_token
+
+networks:
+  front_a: {}
+  front_b: {}
