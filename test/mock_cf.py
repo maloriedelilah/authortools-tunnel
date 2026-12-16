@@ -91,6 +91,16 @@ class H(BaseHTTPRequestHandler):
                 return self.fail("mock failure: line1\nline2 C:\\temp\\c", 500)
             else:
                 return self.fail("mock failure for " + u.path, 500)
+        # /zones/{zone}: the zone's name (MOCK_ZONE_NAME, default
+        # authortools.net), or Cloudflare's 403 "Authentication error"
+        # (MOCK_ZONE=forbidden) or "invalid zone id" (MOCK_ZONE=missing).
+        if parts[:1] == ["zones"] and len(parts) == 2 and method == "GET":
+            how = os.environ.get("MOCK_ZONE", "")
+            if how == "forbidden":
+                return self.reply({"success": False, "errors": [{"code": 10000, "message": "Authentication error"}], "result": None}, 403)
+            if how == "missing":
+                return self.reply({"success": False, "errors": [{"code": 7003, "message": "Could not route to /zones/x, perhaps your object identifier is invalid?"}], "result": None}, 400)
+            return self.ok({"id": parts[1], "name": os.environ.get("MOCK_ZONE_NAME", "authortools.net")})
         # /accounts/{acct}/cfd_tunnel[...]
         if parts[:1] == ["accounts"] and parts[2:3] == ["cfd_tunnel"]:
             if len(parts) == 3 and method == "GET":

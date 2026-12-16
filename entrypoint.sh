@@ -205,6 +205,43 @@ provision_tunnel() {
   # Every check runs before anything is written: look up the tunnel (it may
   # not exist yet) and the DNS name, refuse if either belongs to someone
   # else, and only then create, configure and point.
+  # PLAT-154: the zone id must be DOMAIN's zone. A zone id from another zone
+  # (soyarma.net's on an authortools.net box) used to fail later with only
+  # Cloudflare's "Authentication error", which reads like a token problem.
+  echo "[cf] checking zone ${CF_ZONE_ID}..."
+  ZONE=$(api GET "/zones/${CF_ZONE_ID}")
+  if [ "$(printf '%s' "$ZONE" | jq -r '.success' 2>/dev/null)" != "true" ]; then
+    # Authentication error (10000), unauthorized (9109), or no such zone for
+    # this id (7003, 7000, 1001): retrying can't help.
+    if printf '%s' "$ZONE" | jq -e '.success == false and ([.errors[]?.code] | any(. == 10000 or . == 9109 or . == 7003 or . == 7000 or . == 1001))' >/dev/null 2>&1; then
+      REF_WHAT="reading zone ${CF_ZONE_ID}"
+      REF_DID="GET /zones/${CF_ZONE_ID}"
+      REF_EXP="the zone ${DOMAIN} is in"
+      REF_GOT="the token can't read zone ${CF_ZONE_ID} ($(cf_got "$ZONE"))"
+      REF_NEXT="check CF_ZONE_ID in .env is the Zone ID of the zone ${DOMAIN} is in (the zone's Overview page, right-hand column), and that the token has Zone > DNS > Edit on that zone, then run ./deploy/ship.sh --tunnel."
+      return 2
+    fi
+    call_failed "reading the zone" "GET /zones/${CF_ZONE_ID}" "success true, with the zone's name" "$ZONE"
+    return 1
+  fi
+  ZONE_NAME=$(printf '%s' "$ZONE" | jq -r '.result.name // empty' | tr 'A-Z' 'a-z')
+  ZONE_NAME="${ZONE_NAME%.}"
+  if [ -z "$ZONE_NAME" ]; then
+    call_failed "reading the zone" "GET /zones/${CF_ZONE_ID}" "success true, with the zone's name" "$ZONE"
+    return 1
+  fi
+  case "$DOMAIN" in
+    "$ZONE_NAME"|*."$ZONE_NAME") ;;
+    *)
+      REF_WHAT="checking CF_ZONE_ID is ${DOMAIN}'s zone"
+      REF_DID="GET /zones/${CF_ZONE_ID}"
+      REF_EXP="the zone ${DOMAIN} is in"
+      REF_GOT="zone ${CF_ZONE_ID} is ${ZONE_NAME}, not ${DOMAIN}'s zone"
+      REF_NEXT="CF_ZONE_ID in .env belongs to ${ZONE_NAME}. Put the Zone ID of the zone ${DOMAIN} is in there instead (the zone's Overview page in the Cloudflare dashboard, right-hand column), then run ./deploy/ship.sh --tunnel."
+      return 2 ;;
+  esac
+  printf '%s\n' "[cf] zone: ${ZONE_NAME}"
+
   echo "[cf] resolving tunnel '${TUNNEL_NAME}'..."
   TUNNELS=$(api GET "/accounts/${CF_ACCOUNT_ID}/cfd_tunnel?name=${TUNNEL_NAME}&is_deleted=false")
   [ "$(printf '%s' "$TUNNELS" | jq -r '.success' 2>/dev/null)" = "true" ] || { call_failed "looking up the tunnel" "GET /accounts/…/cfd_tunnel?name=${TUNNEL_NAME}" "success true, with the tunnel or an empty list" "$TUNNELS"; return 1; }
@@ -447,6 +484,16 @@ if [ -n "${TUNNEL_RUN_TOKEN_FILE:-}" ]; then
   start_connector
 fi
 
+# PLAT-154 (Malorie, Dec 14: "assume that all variables and inputs could be
+# malformed"): spaces and line ends are dropped from the account id, the zone
+# id and the domain (a stray space or CR from .env), the ids are lowered, and
+# the domain is lowered with any trailing dot cut, before anything reads them.
+# A value that's only whitespace counts as unset.
+CF_ACCOUNT_ID=$(printf '%s' "${CF_ACCOUNT_ID:-}" | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+CF_ZONE_ID=$(printf '%s' "${CF_ZONE_ID:-}" | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+DOMAIN=$(printf '%s' "${DOMAIN:-}" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+DOMAIN="${DOMAIN%.}"
+
 if [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_ZONE_ID" ] || [ -z "$DOMAIN" ] \
    || { [ -z "$CLOUDFLARE_API_TOKEN" ] && [ -z "$api_token_problem" ] && [ -z "${CLOUDFLARE_API_TOKEN_FILE:-}" ]; }; then
   echo "[cf] Cloudflare API vars not fully set — no tunnel; idling"
@@ -463,6 +510,24 @@ fi
   "read CLOUDFLARE_API_TOKEN_FILE (${CLOUDFLARE_API_TOKEN_FILE:-unset})" \
   "the API token, in a file only this container's user can read" "${api_token_problem:-nothing}" \
   "write the token to secrets/cloudflare_api_token beside the compose file (Prime does this for a granted secret_files entry; by hand: authortools-tunnel README, \"The token file\"), readable by uid 10001 and no one else, then run ./deploy/ship.sh --tunnel."
+
+# Shapes (PLAT-154): Cloudflare's account and zone ids are 32 hex digits, and
+# DOMAIN is a hostname. A malformed value is refused here, by name, rather than
+# surfacing later as Cloudflare's bare "Authentication error".
+is_cf_id() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{32}$'; }
+is_hostname() {
+  [ "${#1}" -le 253 ] || return 1
+  printf '%s' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+}
+is_cf_id "$CF_ACCOUNT_ID" || refuse "checking CF_ACCOUNT_ID" "read CF_ACCOUNT_ID from .env" \
+  "Cloudflare's account id: 32 hex digits" "'${CF_ACCOUNT_ID}' (${#CF_ACCOUNT_ID} characters)" \
+  "copy the Account ID from the Cloudflare dashboard (the account's home page, right-hand column) into CF_ACCOUNT_ID in .env, then run ./deploy/ship.sh --tunnel."
+is_cf_id "$CF_ZONE_ID" || refuse "checking CF_ZONE_ID" "read CF_ZONE_ID from .env" \
+  "Cloudflare's zone id: 32 hex digits" "'${CF_ZONE_ID}' (${#CF_ZONE_ID} characters)" \
+  "copy the Zone ID from the Cloudflare dashboard (the zone's Overview page, right-hand column) for the zone ${DOMAIN} is in, into CF_ZONE_ID in .env, then run ./deploy/ship.sh --tunnel."
+is_hostname "$DOMAIN" || refuse "checking DOMAIN" "read DOMAIN (TUNNEL_DOMAIN in .env)" \
+  "a hostname, e.g. account.authortools.net" "'${DOMAIN}'" \
+  "fix TUNNEL_DOMAIN in .env, then run ./deploy/ship.sh --tunnel."
 
 # The guard: DOMAIN must be one of the names this deployment may serve.
 # Exact, case-insensitive match against the comma-separated list.
