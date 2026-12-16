@@ -31,6 +31,13 @@ It runs in one of two modes, and a box sets one or the other, never both:
   record is turned over in place), then runs the connector. It's
   idempotent, and it retries with backoff until Cloudflare answers.
 - **It checks the guards before writing anything:**
+  - `CF_ACCOUNT_ID` and `CF_ZONE_ID` must be 32 hex digits, and `DOMAIN` a
+    hostname. Spaces and line ends are dropped first, and case doesn't
+    matter (PLAT-154);
+  - `CF_ZONE_ID` must be the zone `DOMAIN` is in. Its name is read first, so
+    another zone's id, or a token that can't read the zone, is refused by
+    name instead of failing later as Cloudflare's bare "Authentication
+    error";
   - `DOMAIN` must be in `TUNNEL_ALLOWED`;
   - `TUNNEL_NAME` must be set;
   - an existing tunnel serving another site's host is refused;

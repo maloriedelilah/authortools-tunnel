@@ -26,6 +26,9 @@ SH
 chmod +x "$work/bin/cloudflared"
 
 ALLOWED="account.authortools.net,account-tunnel.authortools.net"
+# Cloudflare's ids are 32 hex digits (PLAT-154 refuses anything else).
+ACCT="0123456789abcdef0123456789abcdef"
+ZONE_ID="fedcba9876543210fedcba9876543210"
 fails=0
 pass() { echo "  ok   $1"; }
 fail() { echo "  FAIL $1"; fails=$((fails + 1)); }
@@ -56,7 +59,7 @@ run() {
   rm -f "$work/cf.args" "$work/cf.env" "$work/port"
   # Port 0: the kernel picks a free port and the mock writes down the one
   # it got. A guessed port could already be taken on the runner (WR-33).
-  MOCK_RECORDS="$3" MOCK_TUNNELS="${4:-[]}" MOCK_FAIL="${MOCK_FAIL:-}" MOCK_TOKEN="${MOCK_TOKEN:-}" python3 "$here/mock_cf.py" 0 "$work/port" &
+  MOCK_RECORDS="$3" MOCK_TUNNELS="${4:-[]}" MOCK_FAIL="${MOCK_FAIL:-}" MOCK_TOKEN="${MOCK_TOKEN:-}" MOCK_ZONE="${MOCK_ZONE:-}" MOCK_ZONE_NAME="${MOCK_ZONE_NAME:-authortools.net}" python3 "$here/mock_cf.py" 0 "$work/port" &
   mock_pid=$!
   for _ in $(seq 1 50); do [ -s "$work/port" ] && break; sleep 0.1; done
   port="$(cat "$work/port" 2>/dev/null)"
@@ -69,7 +72,7 @@ run() {
   rm -rf "$work/run"; mkdir -p "$work/run"
   # TOKEN_ENV: how the API token arrives (default: the environment, as on a laptop). The run token is written
   # under $work/run, standing in for the container's tmpfs.
-  env CF_API="http://127.0.0.1:$port" ${TOKEN_ENV-CLOUDFLARE_API_TOKEN=test-token} CF_ACCOUNT_ID=acct CF_ZONE_ID=zone \
+  env CF_API="http://127.0.0.1:$port" ${TOKEN_ENV-CLOUDFLARE_API_TOKEN=test-token} CF_ACCOUNT_ID="${ACCT_OVERRIDE-$ACCT}" CF_ZONE_ID="${ZONE_OVERRIDE-$ZONE_ID}" \
     TUNNEL_TOKEN_PATH="$work/run/tunnel/token" TUNNEL_TOKEN=stale-env-token \
     DOMAIN="$2" TUNNEL_ALLOWED="${ALLOWED_OVERRIDE-$ALLOWED}" TUNNEL_NAME="${NAME_OVERRIDE-authortools-account}" ${EXTRA:-} \
     CLOUDFLARED_OUT="$work/cf" PATH="$work/bin:$PATH" $dry \
@@ -224,7 +227,7 @@ check "no Cloudflare call at all" '.calls | length == 0'
 # Did / Expected / Got / Next and what this run had already written.
 MOCK_FAIL="GET dns_records" run "dry run, DNS lookup fails: exits 4 with the reason" "$D" "[$A]" "" dry4
 labels
-logs "Got carries Cloudflare's error" '^    Got:      success false, errors .*mock failure for /zones/zone/dns_records'
+logs "Got carries Cloudflare's error" "^    Got:      success false, errors .*mock failure for /zones/$ZONE_ID/dns_records"
 logs "Next says the running connector was kept" '^    Next:     nothing was replaced'
 check "nothing written" "$no_writes"
 
@@ -292,6 +295,48 @@ EXTRA="TUNNEL_CREATE=0" run "the B connector once A has made the tunnel: joins i
 check "B reused A's tunnel (no create)" '[.calls[] | select(.method == "POST" and (.path | endswith("/cfd_tunnel")))] | length == 0'
 check "B left the CNAME pointing at that tunnel" "$one_cname"
 
+
+
+# --- The zone and the inputs (PLAT-154) ------------------------------------
+# A zone id from another zone used to surface as Cloudflare's bare
+# "Authentication error". Now: refused by name, before any tunnel or DNS call.
+MOCK_ZONE_NAME="soyarma.net" run "CF_ZONE_ID is another zone's: refused, naming the zone" "$D" "[$A]" "" refuse
+labels
+logs "Got names the zone it is" "^    Got:      zone $ZONE_ID is soyarma.net, not account.authortools.net's zone\$"
+check "only the zone was read; no tunnel or DNS call" '[.calls[].path] == ["/zones/'"$ZONE_ID"'"]'
+MOCK_ZONE_NAME="soyarma.net" run "the same as a dry run: exit 3" "$D" "[$A]" "" dry3
+
+MOCK_ZONE_NAME="Authortools.NET." run "a zone name in any case, with a trailing dot, still matches" "$D" "[$A]"
+check "DNS was written (the check passed)" "$one_cname"
+MOCK_ZONE_NAME="account.authortools.net" run "DOMAIN equal to the zone itself: matches" "$D" "[$A]"
+MOCK_ZONE_NAME="tools.net" run "a zone that's only a suffix of the name, not a parent: refused" "$D" "[$A]" "" refuse
+logs "Got names the zone" "is tools.net, not account.authortools.net's zone"
+
+MOCK_ZONE=forbidden run "the token can't read the zone (403, 10000): refused, saying so" "$D" "[$A]" "" refuse
+labels
+logs "Got says the token can't read the zone" "^    Got:      the token can't read zone $ZONE_ID \\(success false, errors .*10000"
+logs "Next says to check the zone id and the token" "^    Next:     check CF_ZONE_ID in .env is the Zone ID"
+check "nothing written" "$no_writes"
+MOCK_ZONE=missing run "no zone with that id (7003): refused" "$D" "[$A]" "" refuse
+MOCK_FAIL="GET zones/$ZONE_ID raw" run "the zone lookup answers garbage: retries" "$D" "[$A]" "" retry
+
+ZONE_OVERRIDE="not-a-zone-id" run "a malformed CF_ZONE_ID: refused before any call" "$D" "[$A]" "" refuse
+labels
+logs "Got shows only the start and the length" "^    Got:      'not…', 13 characters \\(the rest hidden in case it's a token\\)\$"
+if ! grep -q 'not-a-zone-id' "$work/log"; then pass "the whole value never reaches the log"; else fail "the whole value never reaches the log"; fi
+check "no Cloudflare call at all" '.calls | length == 0'
+ACCT_OVERRIDE="0123456789abcdef0123456789abcde" run "a CF_ACCOUNT_ID one digit short: refused" "$D" "[$A]" "" refuse
+logs "Got counts the characters" "31 characters"
+run "a DOMAIN that isn't a hostname: refused" "account..authortools.net" "[$A]" "" refuse
+logs "Got shows the start and the length" "^    Got:      'acc…', 24 characters"
+EXTRA="CLOUDFLARE_API_TOKEN=test-token" run "an API token pasted as the domain: refused, and never logged" "Xyz-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab" "[$A]" "" refuse
+if ! grep -qi 'AbCdEfGhIj' "$work/log"; then pass "the pasted token never reaches the log"; else fail "the pasted token never reaches the log"; sed 's/^/       /' "$work/log"; fi
+check "no Cloudflare call at all" '.calls | length == 0'
+
+ZONE_OVERRIDE="  FEDCBA9876543210FEDCBA9876543210
+" ACCT_OVERRIDE=" 0123456789ABCDEF0123456789ABCDEF " run "ids with spaces, a newline and capitals still work" "  Account.AuthorTools.net.
+" "[$A]"
+check "DNS was written for the cleaned-up name" "$one_cname"
 
 # --- Run-only mode (PLAT-151) ----------------------------------------------
 # The box holds only its tunnel's run token. Nothing is provisioned, so no
