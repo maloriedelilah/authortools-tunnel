@@ -1,7 +1,7 @@
 name: test
 on:
+  # Every PR, stacked ones too (a PR into a feature branch); still no secrets.
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 permissions:
