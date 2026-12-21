@@ -10,7 +10,7 @@
 
 x-tunnel: &tunnel
   # CHANGE: the version and digest from the latest release notes.
-  image: ghcr.io/maloriedelilah/tunnel:2026.12.0-2@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  image: ghcr.io/maloriedelilah/tunnel:2026.12.2-1@sha256:0000000000000000000000000000000000000000000000000000000000000000
   restart: unless-stopped
   # cloudflared drains for up to 30 s (--grace-period); Docker waits 40.
   stop_grace_period: 40s
