@@ -21,10 +21,13 @@
 # 2026.12.0 (Dec 7, PLAT-116): GO-2026-6940 (gobwas/ws, unbounded allocation from
 # a peer's frame length) and gorilla/websocket's mask PRNG; both sums are the
 # release notes', re-hashed from the downloaded binaries.
+# 2026.12.2 (Dec 21): Go 1.27.5 (CVE-2026-97044, -97047 to -97050, -97053).
+# It needs TLS 1.3 to Cloudflare's edge and bootstraps before it connects;
+# both sums are the release notes', re-hashed from the downloaded binaries.
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-ARG CLOUDFLARED_VERSION=2026.12.0
-ARG CLOUDFLARED_SHA256_AMD64=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
-ARG CLOUDFLARED_SHA256_ARM64=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373
+ARG CLOUDFLARED_VERSION=2026.12.2
+ARG CLOUDFLARED_SHA256_AMD64=758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2
+ARG CLOUDFLARED_SHA256_ARM64=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947
 ARG TARGETARCH=amd64
 LABEL org.opencontainers.image.source="https://github.com/maloriedelilah/authortools-tunnel" \
       org.opencontainers.image.description="Author Tools' shared Cloudflare tunnel connector (standards:tunnel)" \
